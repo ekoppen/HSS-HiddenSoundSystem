@@ -13,8 +13,13 @@
 // Gotchas found live in the phase 0 test (2026-11-23), all reflected below:
 // - snapclient runs as root: the EQ state lives in /root/.alsaequal.bin,
 //   as its own _snapclient user the EQ silently went flat.
-// - `--soundcard eq` substring-matches `eqbase` (FLOAT_LE only) and dies;
-//   `default` is the same plug -> eqbase chain and matches exactly.
+// - snapclient picks the first listed device whose name *contains* the
+//   --soundcard value, and passes the value raw to ALSA only if none does.
+//   `eq` hits `eqbase` (FLOAT_LE only) and dies; `default` hits `sysdefault`
+//   on hiddensound (error 524) but not on the tuinhuis, whose list differs.
+//   `plug:default` stacks a second plug and trips an ALSA assertion. So we
+//   pass the *index* of the exact `default` entry from `snapclient --list`
+//   (found live 2026-12-07).
 // - The fifo lives in snapserver's home, not /tmp: fs.protected_fifos
 //   blocks root from opening a fifo owned by another user in /tmp.
 // - Sampleformat must be 44100:16:2 to match librespot's pipe output.
@@ -61,7 +66,13 @@ export function normalizeHost(raw: string | undefined): string {
   return host;
 }
 
-export function snapclientDropIn(host: string): string {
+/** Index of the exact `default` PCM in `snapclient --list` output ("11: default"). */
+export function defaultPcmIndex(listOutput: string): number | null {
+  const m = listOutput.match(/^(\d+): default$/m);
+  return m ? Number(m[1]) : null;
+}
+
+export function snapclientDropIn(host: string, soundcard: string | number): string {
   const safeHost = normalizeHost(host);
   const hostPart = safeHost.includes(':') ? `[${safeHost}]` : safeHost;
   return [
@@ -69,7 +80,7 @@ export function snapclientDropIn(host: string): string {
     'User=root',
     'Group=root',
     'ExecStart=',
-    `ExecStart=/usr/bin/snapclient --logsink=system --player alsa --soundcard default tcp://${hostPart}:${SNAP_STREAM_PORT}`,
+    `ExecStart=/usr/bin/snapclient --logsink=system --player alsa --soundcard ${soundcard} tcp://${hostPart}:${SNAP_STREAM_PORT}`,
     '',
   ].join('\n');
 }
@@ -114,6 +125,18 @@ export function librespotPipeDropIn(unitFile: string): string {
 
 const isLinux = process.platform === 'linux';
 
+/** Falls back to the name (right on the tuinhuis) but says so: a wrong pick is silent otherwise. */
+function snapclientSoundcard(): string | number {
+  try {
+    const idx = defaultPcmIndex(execFileSync('snapclient', ['--list'], { encoding: 'utf8', timeout: 10_000 }));
+    if (idx !== null) return idx;
+    console.error('[Multiroom] `default` niet gevonden in snapclient --list — val terug op de naam.');
+  } catch (e: any) {
+    console.error('[Multiroom] snapclient --list mislukt — val terug op de naam:', e?.message);
+  }
+  return 'default';
+}
+
 function systemctl(...args: string[]): void {
   execFileSync('systemctl', args, { stdio: 'pipe', timeout: 30_000 });
 }
@@ -146,7 +169,7 @@ export async function becomeLeader(): Promise<void> {
     fs.mkdirSync(RUNTIME_DIR, { recursive: true });
     fs.writeFileSync(SNAPSERVER_CONF, snapserverConf(), { mode: 0o644 });
     writeDropIn('snapserver', snapserverDropIn());
-    writeDropIn('snapclient', snapclientDropIn('127.0.0.1'));
+    writeDropIn('snapclient', snapclientDropIn('127.0.0.1', snapclientSoundcard()));
     writeDropIn(LIBRESPOT_UNIT, librespotPipeDropIn(fs.readFileSync(LIBRESPOT_UNIT_FILE, 'utf8')));
     systemctl('unmask', 'snapserver', 'snapclient');
     systemctl('daemon-reload');
@@ -179,7 +202,7 @@ export async function becomeFollower(leaderHost: string, leaderUrl: string): Pro
     return;
   }
   try {
-    writeDropIn('snapclient', snapclientDropIn(leaderHost));
+    writeDropIn('snapclient', snapclientDropIn(leaderHost, snapclientSoundcard()));
     systemctl('stop', LIBRESPOT_UNIT);
     systemctl('unmask', 'snapclient');
     systemctl('daemon-reload');

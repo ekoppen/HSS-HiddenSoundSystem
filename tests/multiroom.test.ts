@@ -5,6 +5,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   librespotPipeDropIn,
+  defaultPcmIndex,
   normalizeHost,
   SNAP_FIFO,
   snapclientDropIn,
@@ -49,15 +50,23 @@ test('librespot drop-in refuses a unit it cannot understand', () => {
   assert.throws(() => librespotPipeDropIn('ExecStart=/usr/bin/librespot --name X\n'), /--backend/);
 });
 
-test('snapclient runs as root on `default` (regression: `eq` matched eqbase, own user lost the EQ)', () => {
-  const dropIn = snapclientDropIn('192.168.178.191');
+test('snapclient runs as root on the given soundcard (regression: own user lost the EQ)', () => {
+  const dropIn = snapclientDropIn('192.168.178.191', 11);
   assert.match(dropIn, /^User=root$/m);
-  assert.match(dropIn, /--soundcard default /);
+  assert.match(dropIn, /--soundcard 11 /);
   assert.match(dropIn, /tcp:\/\/192\.168\.178\.191:1704$/m);
 });
 
 test('snapclient brackets an IPv6 leader address', () => {
-  assert.match(snapclientDropIn('fd06:3c2b::1'), /tcp:\/\/\[fd06:3c2b::1\]:1704/);
+  assert.match(snapclientDropIn('fd06:3c2b::1', 'default'), /tcp:\/\/\[fd06:3c2b::1\]:1704/);
+});
+
+// Verbatim shape from hiddensound: `sysdefault` comes first and would win a
+// substring match on "default"; `eqbase` likewise for "eq".
+test('defaultPcmIndex picks the exact `default`, not sysdefault', () => {
+  const list = '0: null\nDiscard all samples\n\n1: sysdefault\nDefault Audio Device\n\n10: vdownmix\nPlugin\n\n11: default\n\n12: hifisoloist_plug\n\n13: eqbase\n';
+  assert.equal(defaultPcmIndex(list), 11);
+  assert.equal(defaultPcmIndex('1: sysdefault\n'), null);
 });
 
 test('normalizeHost strips the IPv4-mapped prefix and rejects anything else', () => {
