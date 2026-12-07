@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { ArrowLeftRight, Cast, Disc, FastForward, ListMusic, Pause, Play, Repeat, Rewind, Shuffle, Volume2, VolumeX, Waves } from 'lucide-react';
 import { ExternalSourceState, LikedTrack, PlaybackState, Track } from '../types';
 import { LikeButton } from './LikeButton';
+import { MultiroomCard } from './MultiroomCard';
 import { SpotifyArtworkModal } from './SpotifyArtworkModal';
 import { SourcePicker } from './SourcePicker';
 import { Badge, Card, IconButton, ProgressBar, SpecStat, Slider, SpectrumBars } from '../components/ui';
@@ -332,6 +333,8 @@ export const NowPlaying: React.FC<NowPlayingProps> = ({
           </div>
         </div>
       </Card>
+
+      <MultiroomCard />
 
       <Card>
         <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 14 }}>
