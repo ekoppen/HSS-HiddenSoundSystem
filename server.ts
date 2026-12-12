@@ -47,7 +47,7 @@ import gpioRouter from './src/server/routes/gpio.ts';
 import likesRouter from './src/server/routes/likes.ts';
 import radioLogRouter from './src/server/routes/radioLog.ts';
 import hubsRouter from './src/server/routes/hubs.ts';
-import multiroomRouter from './src/server/routes/multiroom.ts';
+import multiroomRouter, { forwardTransportToLeader } from './src/server/routes/multiroom.ts';
 import { resetToSolo } from './src/services/multiroom.ts';
 import settingsBackupRouter from './src/server/routes/settingsBackup.ts';
 
@@ -132,6 +132,7 @@ async function startServer() {
   // source recognition) live in src/server/state.ts.
   app.use(authRouter);
   app.use(audioRouter);
+  app.use(forwardTransportToLeader); // follower: transport goes to the leader (multiroom)
   app.use(playbackRouter);
   app.use(playlistsRouter);
   app.use(recognitionRouter);

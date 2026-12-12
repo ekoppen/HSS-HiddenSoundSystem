@@ -199,14 +199,50 @@ async function mirrorTick(leaderUrl: string, leaderName: string) {
   }
 }
 
+let refreshMirror: () => void = () => {};
+
 async function startMirror(leaderUrl: string, leaderHost: string) {
   if (mirrorTimer) clearInterval(mirrorTimer);
   mirroredTrackKey = '';
   const known = await findHubByAddress(getDbKnownHubs(), [leaderHost], resolveAll).catch(() => null);
   const name = known?.name || leaderUrl;
-  mirrorTimer = setInterval(() => void mirrorTick(leaderUrl, name), MIRROR_INTERVAL_MS);
-  void mirrorTick(leaderUrl, name);
+  refreshMirror = () => void mirrorTick(leaderUrl, name);
+  mirrorTimer = setInterval(refreshMirror, MIRROR_INTERVAL_MS);
+  refreshMirror();
 }
+
+// --- Follower transport: forward to the leader -----------------------------
+// While following, play/pause/next/... on this hub mean "the music we hear",
+// which lives on the leader — so pass them on with our key for it. Volume and
+// mute are deliberately NOT forwarded: those stay per room.
+// Mounted in server.ts *before* the playback router; a no-op when not a follower.
+const FORWARDED_TRANSPORT = /^\/api\/playback\/(play|pause|toggle|seek|next|previous|shuffle|repeat)$/;
+
+export const forwardTransportToLeader: express.RequestHandler = async (req, res, next) => {
+  const { role, leaderUrl } = getMultiroomState();
+  if (req.method !== 'POST' || role !== 'follower' || !leaderUrl || !FORWARDED_TRANSPORT.test(req.path)) return next();
+  try {
+    const leader = await leaderHub(leaderUrl);
+    if (!leader?.apiKey) {
+      const error = `Bediening gaat naar de leider (${leaderUrl}), maar die staat niet met API-sleutel in de lijst met hubs.`;
+      console.error(`[Multiroom] ${error}`);
+      return res.status(409).json({ error });
+    }
+    const upstream = await fetch(new URL(req.path, leader.url), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-API-Key': leader.apiKey },
+      body: JSON.stringify(req.body ?? {}),
+      signal: AbortSignal.timeout(10_000),
+    });
+    const body = await upstream.json().catch(() => ({}));
+    if (!upstream.ok) console.error(`[Multiroom] ${req.path} naar ${leader.name} mislukt: HTTP ${upstream.status}`, body);
+    refreshMirror(); // show the result now instead of on the next 2 s poll
+    res.status(upstream.status).json(body);
+  } catch (e: any) {
+    console.error(`[Multiroom] ${req.path} doorsturen naar leider mislukt:`, e?.message || e);
+    res.status(502).json({ error: `Leider niet bereikbaar: ${e?.message || e}` });
+  }
+};
 
 // Called by the leader. Its address comes from the connection itself, so the
 // leader never needs to know (or guess) its own LAN address.
@@ -317,12 +353,17 @@ router.post('/api/multiroom/join', requireAudioPermission('audio:control'), asyn
 
 // Browser -> this hub: "stop playing along". Asks the leader to drop us; if
 // the leader can't be reached, goes solo anyway so nobody is ever stuck.
+/** Follower: the known hub (with key) we're following, or null. */
+async function leaderHub(leaderUrl: string) {
+  const address = new URL(leaderUrl).hostname.replace(/^\[|\]$/g, '');
+  const known = await findHubByAddress(getDbKnownHubs(), [address], resolveAll);
+  return known ? getDbKnownHubWithKey(known.id) : null;
+}
+
 router.post('/api/multiroom/leave', requireAudioPermission('audio:control'), async (req, res) => {
   const { role, leaderUrl } = getMultiroomState();
   if (role !== 'follower' || !leaderUrl) return res.json({ success: true, ...describeState() });
-  const address = new URL(leaderUrl).hostname.replace(/^\[|\]$/g, '');
-  const known = await findHubByAddress(getDbKnownHubs(), [address], resolveAll);
-  const leader = known ? getDbKnownHubWithKey(known.id) : null;
+  const leader = await leaderHub(leaderUrl);
   const errors: string[] = [];
   if (leader?.apiKey) {
     const result = await sendToHub(leader, '/api/multiroom/leave-request', { addresses: ownAddresses() });
