@@ -12,6 +12,7 @@ import {
   findHubByAddress,
   getMultiroomState,
   normalizeHost,
+  ownAddresses,
   resetToSolo,
   setMemberHubIds,
 } from '../../services/multiroom.ts';
@@ -158,15 +159,24 @@ router.post('/api/multiroom/unfollow', requireAudioPermission('audio:control'), 
 const resolveAll = (host: string) => dns.lookup(host, { all: true }).then((a) => a.map((x) => x.address));
 const PEER_TIMEOUT_MS = 3_000;
 
-/** The known hub on the other end of this request, or null. */
+/**
+ * The known hub on the other end of this request, or null. Matches the
+ * connection's address plus the addresses the caller lists about itself
+ * (body.addresses) — trusting those is fine, the request already passed
+ * the API-key check.
+ */
 async function requestingHub(req: express.Request) {
-  let address: string;
-  try {
-    address = normalizeHost(req.socket.remoteAddress);
-  } catch {
-    return null;
-  }
-  return findHubByAddress(getDbKnownHubs(), address, resolveAll);
+  const candidates = [req.socket.remoteAddress, ...(Array.isArray(req.body?.addresses) ? req.body.addresses.slice(0, 16) : [])];
+  const addresses = candidates.flatMap((a) => {
+    try {
+      return [normalizeHost(typeof a === 'string' ? a : undefined)];
+    } catch {
+      return [];
+    }
+  });
+  const hub = await findHubByAddress(getDbKnownHubs(), addresses, resolveAll);
+  if (!hub) console.error('[Multiroom] Aanvrager niet herkend, adressen:', addresses.join(', '));
+  return hub;
 }
 
 // What every keyed hub is playing right now, fetched server-side (no CORS,
@@ -208,7 +218,7 @@ router.post('/api/multiroom/join', requireAudioPermission('audio:control'), asyn
   if (getMultiroomState().memberHubIds.length > 0) {
     return res.status(409).json({ error: 'Deze hub leidt zelf een groep — hef die eerst op.' });
   }
-  const result = await sendToHub(hub, '/api/multiroom/join-request', {});
+  const result = await sendToHub(hub, '/api/multiroom/join-request', { addresses: ownAddresses() });
   if (!result.ok) return res.status(502).json({ error: result.error });
   res.json({ success: true, ...describeState() });
 });
@@ -219,11 +229,11 @@ router.post('/api/multiroom/leave', requireAudioPermission('audio:control'), asy
   const { role, leaderUrl } = getMultiroomState();
   if (role !== 'follower' || !leaderUrl) return res.json({ success: true, ...describeState() });
   const address = new URL(leaderUrl).hostname.replace(/^\[|\]$/g, '');
-  const known = await findHubByAddress(getDbKnownHubs(), address, resolveAll);
+  const known = await findHubByAddress(getDbKnownHubs(), [address], resolveAll);
   const leader = known ? getDbKnownHubWithKey(known.id) : null;
   const errors: string[] = [];
   if (leader?.apiKey) {
-    const result = await sendToHub(leader, '/api/multiroom/leave-request', {});
+    const result = await sendToHub(leader, '/api/multiroom/leave-request', { addresses: ownAddresses() });
     if (!result.ok && result.error) errors.push(result.error);
   } else {
     errors.push(`Leider ${leaderUrl} staat niet (met API-sleutel) in de lijst met hubs`);
@@ -235,7 +245,7 @@ router.post('/api/multiroom/leave', requireAudioPermission('audio:control'), asy
 // Hub -> leader (this hub): add / drop the calling hub.
 router.post('/api/multiroom/join-request', requireAudioPermission('audio:control'), async (req, res) => {
   const hub = await requestingHub(req);
-  if (!hub) return res.status(403).json({ error: 'Deze hub kent de aanvrager niet — voeg hem toe bij Andere HSS-hubs, met API-sleutel.' });
+  if (!hub) return res.status(403).json({ error: 'Kent de aanvragende hub niet (op geen van zijn adressen) — voeg hem op deze hub toe bij Andere HSS-hubs, met API-sleutel.' });
   const { memberHubIds } = getMultiroomState();
   const r = await applyGroup([...new Set([...memberHubIds, hub.id])], req.protocol);
   res.status(r.status).json(r.body);

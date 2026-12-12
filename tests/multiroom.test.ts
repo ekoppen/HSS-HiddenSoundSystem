@@ -90,14 +90,15 @@ test('mpv goes to ALSA eq solo, and to the fifo as raw 44.1k s16 stereo when lea
   assert.ok(fifo.includes('--audio-format=s16'));
 });
 
-test('findHubByAddress matches a literal IP or a resolved hostname, skips bad urls', async () => {
+test('findHubByAddress matches any of the caller\'s addresses, literal or resolved, skips bad urls', async () => {
   const hubs = [
     { id: 'bad', url: 'not a url' },
     { id: 'tuin', url: 'http://192.168.178.138:3000' },
     { id: 'woon', url: 'http://hiddensound:3000' },
   ];
   const lookup = async (host: string) => (host === 'hiddensound' ? ['192.168.178.191'] : []);
-  assert.equal((await findHubByAddress(hubs, '192.168.178.138', lookup))?.id, 'tuin');
-  assert.equal((await findHubByAddress(hubs, '192.168.178.191', lookup))?.id, 'woon');
-  assert.equal(await findHubByAddress(hubs, '10.0.0.1', lookup), null);
+  // Regression: tuinhuis sends from eth0 (.132) but is known by its wifi address (.138).
+  assert.equal((await findHubByAddress(hubs, ['192.168.178.132', '192.168.178.138'], lookup))?.id, 'tuin');
+  assert.equal((await findHubByAddress(hubs, ['192.168.178.191'], lookup))?.id, 'woon');
+  assert.equal(await findHubByAddress(hubs, ['10.0.0.1'], lookup), null);
 });

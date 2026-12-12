@@ -25,6 +25,7 @@
 // - Sampleformat must be 44100:16:2 to match librespot's pipe output.
 import { execFileSync } from 'child_process';
 import fs from 'fs';
+import os from 'os';
 import { clearHealthIssue, reportHealthIssue } from './healthLog.ts';
 import { setLocalAudioOutput } from './localPlayer.ts';
 
@@ -122,24 +123,35 @@ export function librespotPipeDropIn(unitFile: string): string {
 }
 
 /**
- * Which known hub is calling, judged by the connection's address. Hub URLs
- * may hold a hostname ("http://hiddensound:3000"), so each is resolved the
- * same way fetch() would. `lookup` is injectable for the test.
+ * Which known hub is calling, judged by its addresses. More than one: a Pi on
+ * cable *and* wifi sends from one (tuinhuis: eth0 .132) while known_hubs may
+ * hold the other (.138) — found live 2026-12-12. Hub URLs may hold a
+ * hostname ("http://hiddensound:3000"), so each is resolved the same way
+ * fetch() would. `lookup` is injectable for the test.
  */
 export async function findHubByAddress<T extends { url: string }>(
   hubs: T[],
-  address: string,
+  addresses: string[],
   lookup: (host: string) => Promise<string[]>,
 ): Promise<T | null> {
   for (const hub of hubs) {
     try {
       const host = new URL(hub.url).hostname.replace(/^\[|\]$/g, '');
-      if (host === address || (await lookup(host)).includes(address)) return hub;
+      const hubAddresses = addresses.includes(host) ? [host] : await lookup(host);
+      if (hubAddresses.some((a) => addresses.includes(a))) return hub;
     } catch (e: any) {
       console.error(`[Multiroom] Adres van ${hub.url} opzoeken mislukt:`, e?.message || e);
     }
   }
   return null;
+}
+
+/** This machine's LAN addresses, sent along with a join/leave request. */
+export function ownAddresses(): string[] {
+  return Object.values(os.networkInterfaces())
+    .flat()
+    .filter((i) => i && !i.internal && !i.address.startsWith('fe80'))
+    .map((i) => i!.address);
 }
 
 // --- system side (Linux only) ---------------------------------------------
