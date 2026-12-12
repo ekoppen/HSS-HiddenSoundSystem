@@ -16,7 +16,16 @@ import {
   resetToSolo,
   setMemberHubIds,
 } from '../../services/multiroom.ts';
-import { broadcastWebSocket, clearSpotifyToStandby, playbackState, PORT, requireAudioPermission } from '../state.ts';
+import {
+  broadcastWebSocket,
+  cancelPendingAutoStopCast,
+  clearSpotifyToStandby,
+  exitCastStandby,
+  maybeAutoCast,
+  playbackState,
+  PORT,
+  requireAudioPermission,
+} from '../state.ts';
 
 const router = express.Router();
 // A follow makes the other hub restart systemd units — give it time. A
@@ -161,6 +170,15 @@ async function mirrorTick(leaderUrl: string, leaderName: string) {
     // The screens only show a Spotify track while spotifyConnected is true —
     // here Spotify lives on the leader, so take its word for it.
     playbackState.spotifyConnected = !!leader.spotifyConnected;
+    // The kiosk/cast screen has its own standby flag that only a real
+    // "playback started" event clears — do the same here, or the screen
+    // keeps showing the clock while the music plays. maybeAutoCast once per
+    // start (it may (re)cast to a Nest Hub); after that just keep it awake.
+    if (leader.isPlaying && !playbackState.isPlaying) maybeAutoCast();
+    else if (leader.isPlaying) {
+      cancelPendingAutoStopCast();
+      exitCastStandby();
+    }
     playbackState.isPlaying = !!leader.isPlaying;
     playbackState.positionMs = leader.positionMs || 0;
     playbackState.durationMs = leader.durationMs || 0;
