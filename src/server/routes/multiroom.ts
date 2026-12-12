@@ -218,9 +218,18 @@ async function startMirror(leaderUrl: string, leaderHost: string) {
 // Mounted in server.ts *before* the playback router; a no-op when not a follower.
 const FORWARDED_TRANSPORT = /^\/api\/playback\/(play|pause|toggle|seek|next|previous|shuffle|repeat)$/;
 
-export const forwardTransportToLeader: express.RequestHandler = async (req, res, next) => {
+// The caller's own rights are checked first (audio:control): the forward
+// goes out with *our* key for the leader, so a weaker key here must not
+// borrow those rights (security review 2026-12-12).
+const requireControl = requireAudioPermission('audio:control');
+
+export const forwardTransportToLeader: express.RequestHandler = (req, res, next) => {
   const { role, leaderUrl } = getMultiroomState();
   if (req.method !== 'POST' || role !== 'follower' || !leaderUrl || !FORWARDED_TRANSPORT.test(req.path)) return next();
+  requireControl(req, res, () => void forwardToLeader(req, res, leaderUrl));
+};
+
+async function forwardToLeader(req: express.Request, res: express.Response, leaderUrl: string) {
   try {
     const leader = await leaderHub(leaderUrl);
     if (!leader?.apiKey) {
@@ -242,7 +251,7 @@ export const forwardTransportToLeader: express.RequestHandler = async (req, res,
     console.error(`[Multiroom] ${req.path} doorsturen naar leider mislukt:`, e?.message || e);
     res.status(502).json({ error: `Leider niet bereikbaar: ${e?.message || e}` });
   }
-};
+}
 
 // Called by the leader. Its address comes from the connection itself, so the
 // leader never needs to know (or guess) its own LAN address.
