@@ -6,6 +6,7 @@ import assert from 'node:assert/strict';
 import {
   librespotPipeDropIn,
   defaultPcmIndex,
+  findHubByAddress,
   normalizeHost,
   SNAP_FIFO,
   snapclientDropIn,
@@ -87,4 +88,16 @@ test('mpv goes to ALSA eq solo, and to the fifo as raw 44.1k s16 stereo when lea
   assert.ok(fifo.includes('--ao-pcm-waveheader=no'));
   assert.ok(fifo.includes('--audio-samplerate=44100'));
   assert.ok(fifo.includes('--audio-format=s16'));
+});
+
+test('findHubByAddress matches a literal IP or a resolved hostname, skips bad urls', async () => {
+  const hubs = [
+    { id: 'bad', url: 'not a url' },
+    { id: 'tuin', url: 'http://192.168.178.138:3000' },
+    { id: 'woon', url: 'http://hiddensound:3000' },
+  ];
+  const lookup = async (host: string) => (host === 'hiddensound' ? ['192.168.178.191'] : []);
+  assert.equal((await findHubByAddress(hubs, '192.168.178.138', lookup))?.id, 'tuin');
+  assert.equal((await findHubByAddress(hubs, '192.168.178.191', lookup))?.id, 'woon');
+  assert.equal(await findHubByAddress(hubs, '10.0.0.1', lookup), null);
 });

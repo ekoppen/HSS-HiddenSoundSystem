@@ -1,9 +1,10 @@
 import React, { useEffect, useState } from 'react';
-import { ArrowLeftRight, Disc, Disc3, HardDrive, Mic, Music2, Play, Radio as RadioIcon, RefreshCw, Square } from 'lucide-react';
+import { ArrowLeftRight, Disc, Disc3, HardDrive, Mic, Music2, Play, Radio as RadioIcon, RefreshCw, Speaker, Square } from 'lucide-react';
 import { ExternalSourceState, Track } from '../types';
 import { Modal, Tabs } from './ui';
 import { NasBrowser } from './NasBrowser';
 import { NasMusicLibrary } from './NasMusicLibrary';
+import { PeerHubsTab } from './PeerHubsTab';
 
 interface WebRadioStation {
   id: string;
@@ -50,7 +51,8 @@ interface SourcePickerProps {
  * either screen without threading state through App.tsx.
  */
 export const SourcePicker: React.FC<SourcePickerProps> = ({ isOpen, onClose, onBrowseSpotify, scale = 100 }) => {
-  const [tab, setTab] = useState<'radio' | 'nas' | 'spotify' | 'external'>('radio');
+  const [tab, setTab] = useState<'radio' | 'nas' | 'spotify' | 'external' | 'hubs'>('radio');
+  const [hasPeerHubs, setHasPeerHubs] = useState(false);
   // Shares its localStorage key with PlaylistManager's NAS toggle so the
   // library-vs-files choice stays consistent between the two places NAS
   // browsing shows up, rather than each remembering its own.
@@ -92,6 +94,10 @@ export const SourcePicker: React.FC<SourcePickerProps> = ({ isOpen, onClose, onB
       })
       .catch(() => {});
     fetchExternalStatus();
+    fetch('/api/hubs')
+      .then((r) => r.json())
+      .then((res) => setHasPeerHubs((res.hubs || []).some((h: any) => h.hasApiKey)))
+      .catch((e) => console.error('[SourcePicker] Hubs ophalen mislukt:', e));
     // Only the kiosk (no onBrowseSpotify — see the prop's doc comment) needs
     // this: the admin app already has a full Spotify browser/search behind
     // that button, so fetching the same list again here would be wasted
@@ -199,6 +205,7 @@ export const SourcePicker: React.FC<SourcePickerProps> = ({ isOpen, onClose, onB
     { id: 'nas', label: 'NAS', icon: <HardDrive size={14} /> },
     ...(status?.hasSpotifyCredentials ? [{ id: 'spotify', label: 'Spotify', icon: <Music2 size={14} /> }] : []),
     { id: 'external', label: 'Extern (LP/CD)', icon: <Mic size={14} /> },
+    ...(hasPeerHubs ? [{ id: 'hubs', label: 'Andere HSS', icon: <Speaker size={14} /> }] : []),
   ];
 
   return (
@@ -355,6 +362,8 @@ export const SourcePicker: React.FC<SourcePickerProps> = ({ isOpen, onClose, onB
             )}
           </div>
         )}
+
+        {tab === 'hubs' && hasPeerHubs && <PeerHubsTab onJoined={onClose} />}
 
         {tab === 'external' && (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>

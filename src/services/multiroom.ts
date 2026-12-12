@@ -121,6 +121,27 @@ export function librespotPipeDropIn(unitFile: string): string {
   return ['[Service]', 'ExecStart=', piped, ''].join('\n');
 }
 
+/**
+ * Which known hub is calling, judged by the connection's address. Hub URLs
+ * may hold a hostname ("http://hiddensound:3000"), so each is resolved the
+ * same way fetch() would. `lookup` is injectable for the test.
+ */
+export async function findHubByAddress<T extends { url: string }>(
+  hubs: T[],
+  address: string,
+  lookup: (host: string) => Promise<string[]>,
+): Promise<T | null> {
+  for (const hub of hubs) {
+    try {
+      const host = new URL(hub.url).hostname.replace(/^\[|\]$/g, '');
+      if (host === address || (await lookup(host)).includes(address)) return hub;
+    } catch (e: any) {
+      console.error(`[Multiroom] Adres van ${hub.url} opzoeken mislukt:`, e?.message || e);
+    }
+  }
+  return null;
+}
+
 // --- system side (Linux only) ---------------------------------------------
 
 const isLinux = process.platform === 'linux';

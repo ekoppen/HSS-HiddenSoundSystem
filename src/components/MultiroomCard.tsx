@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { Speaker } from 'lucide-react';
-import { Card, Toggle } from './ui';
+import { Button, Card, Toggle } from './ui';
 
 interface KnownHub {
   id: string;
@@ -42,24 +42,26 @@ export const MultiroomCard: React.FC = () => {
 
   if (!state || (hubs.length === 0 && state.role !== 'follower')) return null;
 
-  const setMember = async (hubId: string, on: boolean) => {
+  const setMember = (hubId: string, on: boolean) =>
+    send('/api/multiroom/group', { hubIds: on ? [...state.memberHubIds, hubId] : state.memberHubIds.filter((id) => id !== hubId) }, hubId);
+
+  const send = async (path: string, body: object, id: string) => {
     if (busyId) return;
-    const hubIds = on ? [...state.memberHubIds, hubId] : state.memberHubIds.filter((id) => id !== hubId);
-    setBusyId(hubId);
+    setBusyId(id);
     setError(null);
     try {
-      const res = await fetch('/api/multiroom/group', {
+      const res = await fetch(path, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ hubIds }),
+        body: JSON.stringify(body),
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error([data.error || `HTTP ${res.status}`, ...(data.errors || [])].join(' — '));
       setState(data);
       if (data.errors?.length) setError(data.errors.join(' — '));
     } catch (e: any) {
-      console.error('[Multiroom] Groep aanpassen mislukt:', e);
-      setError(e?.message || 'Groep aanpassen mislukt');
+      console.error(`[Multiroom] ${path} mislukt:`, e);
+      setError(e?.message || 'Mislukt');
     } finally {
       setBusyId(null);
     }
@@ -72,9 +74,12 @@ export const MultiroomCard: React.FC = () => {
         <span style={{ ...label, color: 'var(--text-primary)' }}>Ook spelen in</span>
       </div>
       {state.role === 'follower' ? (
-        <p style={{ font: 'var(--text-mono-sm)', color: 'var(--text-muted)', margin: 0 }}>
-          Deze hub speelt mee met {state.leaderUrl}. Beheer de groep daar.
-        </p>
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12 }}>
+          <p style={{ font: 'var(--text-mono-sm)', color: 'var(--text-muted)', margin: 0 }}>Deze hub speelt mee met {state.leaderUrl}.</p>
+          <Button variant="secondary" size="sm" onClick={() => send('/api/multiroom/leave', {}, 'leave')}>
+            {busyId === 'leave' ? 'Bezig…' : 'Stoppen met meespelen'}
+          </Button>
+        </div>
       ) : (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
           {hubs.map((hub) => (

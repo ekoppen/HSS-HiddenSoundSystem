@@ -2,12 +2,14 @@
 // and tells each chosen hub to follow it, authenticating with the API key
 // stored for that hub in known_hubs. See services/multiroom.ts for what
 // leader/follower actually do to the audio chain.
+import dns from 'dns/promises';
 import express from 'express';
 import { getDbKnownHubs, getDbKnownHubWithKey } from '../../../db.ts';
 import { stopLocal } from '../../services/localPlayer.ts';
 import {
   becomeFollower,
   becomeLeader,
+  findHubByAddress,
   getMultiroomState,
   normalizeHost,
   resetToSolo,
@@ -16,8 +18,10 @@ import {
 import { clearSpotifyToStandby, PORT, requireAudioPermission } from '../state.ts';
 
 const router = express.Router();
-// A follow makes the other hub restart systemd units — give it time.
-const HUB_REQUEST_TIMEOUT_MS = 15_000;
+// A follow makes the other hub restart systemd units — give it time. A
+// join-request waits for the leader to restart its own units *and* follow
+// us back, hence the margin.
+const HUB_REQUEST_TIMEOUT_MS = 30_000;
 
 type KnownHubWithKey = NonNullable<ReturnType<typeof getDbKnownHubWithKey>>;
 
@@ -51,23 +55,21 @@ router.get('/api/multiroom', (req, res) => {
   res.json({ success: true, ...describeState() });
 });
 
-// Body: { hubIds: string[] } — the full desired member list. [] dissolves the group.
-router.post('/api/multiroom/group', requireAudioPermission('audio:control'), async (req, res) => {
-  const hubIds: unknown = req.body?.hubIds;
-  if (!Array.isArray(hubIds) || !hubIds.every((id) => typeof id === 'string')) {
-    return res.status(400).json({ error: 'hubIds moet een lijst met hub-id\'s zijn' });
-  }
-  const wanted = [...new Set(hubIds as string[])];
+type Reply = { status: number; body: object };
+const reply = (status: number, body: object): Reply => ({ status, body });
+
+/** Makes this hub lead exactly `wanted` (known_hubs ids); [] dissolves the group. */
+async function applyGroup(wanted: string[], protocol: string): Promise<Reply> {
   const current = getMultiroomState();
   if (current.role === 'follower') {
-    return res.status(409).json({ error: `Deze hub speelt mee met ${current.leaderUrl} — maak hem daar eerst los.` });
+    return reply(409, { error: `Deze hub speelt mee met ${current.leaderUrl} — maak hem daar eerst los.` });
   }
 
   const hubs: KnownHubWithKey[] = [];
   for (const id of wanted) {
     const hub = getDbKnownHubWithKey(id);
-    if (!hub) return res.status(404).json({ error: `Onbekende hub: ${id}` });
-    if (!hub.apiKey) return res.status(400).json({ error: `Geen API-sleutel ingesteld voor ${hub.name}` });
+    if (!hub) return reply(404, { error: `Onbekende hub: ${id}` });
+    if (!hub.apiKey) return reply(400, { error: `Geen API-sleutel ingesteld voor ${hub.name}` });
     hubs.push(hub);
   }
 
@@ -80,28 +82,38 @@ router.post('/api/multiroom/group', requireAudioPermission('audio:control'), asy
 
   if (hubs.length === 0) {
     await resetToSolo();
-    return res.json({ success: true, errors, ...describeState() });
+    return reply(200, { success: true, errors, ...describeState() });
   }
 
   try {
     await becomeLeader();
   } catch (e: any) {
-    return res.status(500).json({ error: e.message });
+    return reply(500, { error: e.message });
   }
 
   const joined = current.memberHubIds.filter((id) => wanted.includes(id));
   const newHubs = hubs.filter((h) => !joined.includes(h.id));
   const results = await Promise.all(
-    newHubs.map((h) => sendToHub(h, '/api/multiroom/follow', { leaderPort: PORT, leaderProtocol: req.protocol })),
+    newHubs.map((h) => sendToHub(h, '/api/multiroom/follow', { leaderPort: PORT, leaderProtocol: protocol })),
   );
   newHubs.forEach((h, i) => (results[i].ok ? joined.push(h.id) : errors.push(results[i].error!)));
   setMemberHubIds(joined);
 
   if (joined.length === 0) {
     await resetToSolo();
-    return res.status(502).json({ error: 'Geen enkele hub kon meedoen', errors });
+    return reply(502, { error: 'Geen enkele hub kon meedoen', errors });
   }
-  res.json({ success: true, errors, ...describeState() });
+  return reply(200, { success: true, errors, ...describeState() });
+}
+
+// Body: { hubIds: string[] } — the full desired member list. [] dissolves the group.
+router.post('/api/multiroom/group', requireAudioPermission('audio:control'), async (req, res) => {
+  const hubIds: unknown = req.body?.hubIds;
+  if (!Array.isArray(hubIds) || !hubIds.every((id) => typeof id === 'string')) {
+    return res.status(400).json({ error: 'hubIds moet een lijst met hub-id\'s zijn' });
+  }
+  const r = await applyGroup([...new Set(hubIds as string[])], req.protocol);
+  res.status(r.status).json(r.body);
 });
 
 // Called by the leader. Its address comes from the connection itself, so the
@@ -137,6 +149,105 @@ router.post('/api/multiroom/follow', requireAudioPermission('audio:control'), as
 router.post('/api/multiroom/unfollow', requireAudioPermission('audio:control'), async (req, res) => {
   if (getMultiroomState().role === 'follower') await resetToSolo();
   res.json({ success: true, ...describeState() });
+});
+
+// --- Joining from the follower's side ("tap into" another hub) -------------
+// The follower asks; the leader decides, via the same applyGroup as its own
+// toggles, so the leader's member list is always the single source of truth.
+
+const resolveAll = (host: string) => dns.lookup(host, { all: true }).then((a) => a.map((x) => x.address));
+const PEER_TIMEOUT_MS = 3_000;
+
+/** The known hub on the other end of this request, or null. */
+async function requestingHub(req: express.Request) {
+  let address: string;
+  try {
+    address = normalizeHost(req.socket.remoteAddress);
+  } catch {
+    return null;
+  }
+  return findHubByAddress(getDbKnownHubs(), address, resolveAll);
+}
+
+// What every keyed hub is playing right now, fetched server-side (no CORS,
+// and the browser never needs the other hub's key).
+router.get('/api/multiroom/peers', async (req, res) => {
+  const hubs = getDbKnownHubs().filter((h: any) => h.hasApiKey);
+  const peers = await Promise.all(
+    hubs.map(async (h: any) => {
+      try {
+        const get = (path: string) =>
+          fetch(new URL(path, h.url), { signal: AbortSignal.timeout(PEER_TIMEOUT_MS) }).then((r) => {
+            if (!r.ok) throw new Error(`HTTP ${r.status}`);
+            return r.json();
+          });
+        const [status, multiroom] = await Promise.all([get('/api/status'), get('/api/multiroom')]);
+        const track = status.playback?.currentTrack;
+        return {
+          id: h.id,
+          name: h.name,
+          reachable: true,
+          isPlaying: !!status.playback?.isPlaying,
+          role: multiroom.role,
+          track: track ? { title: track.title, artist: track.artist, coverUrl: track.coverUrl } : null,
+        };
+      } catch (e: any) {
+        console.error(`[Multiroom] Status van ${h.name} ophalen mislukt:`, e?.message || e);
+        return { id: h.id, name: h.name, reachable: false, isPlaying: false, role: null, track: null };
+      }
+    }),
+  );
+  res.json({ success: true, peers });
+});
+
+// Browser -> this hub: "play along with hub X". Body: { hubId }
+router.post('/api/multiroom/join', requireAudioPermission('audio:control'), async (req, res) => {
+  const hub = typeof req.body?.hubId === 'string' ? getDbKnownHubWithKey(req.body.hubId) : null;
+  if (!hub) return res.status(404).json({ error: 'Onbekende hub' });
+  if (!hub.apiKey) return res.status(400).json({ error: `Geen API-sleutel ingesteld voor ${hub.name}` });
+  if (getMultiroomState().memberHubIds.length > 0) {
+    return res.status(409).json({ error: 'Deze hub leidt zelf een groep — hef die eerst op.' });
+  }
+  const result = await sendToHub(hub, '/api/multiroom/join-request', {});
+  if (!result.ok) return res.status(502).json({ error: result.error });
+  res.json({ success: true, ...describeState() });
+});
+
+// Browser -> this hub: "stop playing along". Asks the leader to drop us; if
+// the leader can't be reached, goes solo anyway so nobody is ever stuck.
+router.post('/api/multiroom/leave', requireAudioPermission('audio:control'), async (req, res) => {
+  const { role, leaderUrl } = getMultiroomState();
+  if (role !== 'follower' || !leaderUrl) return res.json({ success: true, ...describeState() });
+  const address = new URL(leaderUrl).hostname.replace(/^\[|\]$/g, '');
+  const known = await findHubByAddress(getDbKnownHubs(), address, resolveAll);
+  const leader = known ? getDbKnownHubWithKey(known.id) : null;
+  const errors: string[] = [];
+  if (leader?.apiKey) {
+    const result = await sendToHub(leader, '/api/multiroom/leave-request', {});
+    if (!result.ok && result.error) errors.push(result.error);
+  } else {
+    errors.push(`Leider ${leaderUrl} staat niet (met API-sleutel) in de lijst met hubs`);
+  }
+  if (getMultiroomState().role === 'follower') await resetToSolo(); // leader didn't unfollow us
+  res.json({ success: true, errors, ...describeState() });
+});
+
+// Hub -> leader (this hub): add / drop the calling hub.
+router.post('/api/multiroom/join-request', requireAudioPermission('audio:control'), async (req, res) => {
+  const hub = await requestingHub(req);
+  if (!hub) return res.status(403).json({ error: 'Deze hub kent de aanvrager niet — voeg hem toe bij Andere HSS-hubs, met API-sleutel.' });
+  const { memberHubIds } = getMultiroomState();
+  const r = await applyGroup([...new Set([...memberHubIds, hub.id])], req.protocol);
+  res.status(r.status).json(r.body);
+});
+
+router.post('/api/multiroom/leave-request', requireAudioPermission('audio:control'), async (req, res) => {
+  const hub = await requestingHub(req);
+  if (!hub) return res.status(403).json({ error: 'Onbekende aanvrager' });
+  const { role, memberHubIds } = getMultiroomState();
+  if (role !== 'leader' || !memberHubIds.includes(hub.id)) return res.json({ success: true, ...describeState() });
+  const r = await applyGroup(memberHubIds.filter((id) => id !== hub.id), req.protocol);
+  res.status(r.status).json(r.body);
 });
 
 export default router;
