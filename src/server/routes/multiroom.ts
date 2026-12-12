@@ -152,8 +152,15 @@ async function mirrorTick(leaderUrl: string, leaderName: string) {
       mirroredTrackKey = key;
       playbackState.currentTrack = track;
       playbackState.queue = [];
-      broadcastWebSocket({ event: 'track_change', timestamp: Date.now(), data: { track, queue: [], isLiveSpotify: false } });
+      broadcastWebSocket({
+        event: 'track_change',
+        timestamp: Date.now(),
+        data: { track, queue: [], isLiveSpotify: false, spotifyConnected: !!leader.spotifyConnected },
+      });
     }
+    // The screens only show a Spotify track while spotifyConnected is true —
+    // here Spotify lives on the leader, so take its word for it.
+    playbackState.spotifyConnected = !!leader.spotifyConnected;
     playbackState.isPlaying = !!leader.isPlaying;
     playbackState.positionMs = leader.positionMs || 0;
     playbackState.durationMs = leader.durationMs || 0;
@@ -166,6 +173,7 @@ async function mirrorTick(leaderUrl: string, leaderName: string) {
         positionMs: playbackState.positionMs,
         durationMs: playbackState.durationMs,
         activeProfileName: playbackState.activeProfileName,
+        spotifyConnected: playbackState.spotifyConnected,
       },
     });
   } catch (e: any) {
