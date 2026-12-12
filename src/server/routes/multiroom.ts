@@ -16,7 +16,7 @@ import {
   resetToSolo,
   setMemberHubIds,
 } from '../../services/multiroom.ts';
-import { clearSpotifyToStandby, PORT, requireAudioPermission } from '../state.ts';
+import { broadcastWebSocket, clearSpotifyToStandby, playbackState, PORT, requireAudioPermission } from '../state.ts';
 
 const router = express.Router();
 // A follow makes the other hub restart systemd units — give it time. A
@@ -117,6 +117,71 @@ router.post('/api/multiroom/group', requireAudioPermission('audio:control'), asy
   res.status(r.status).json(r.body);
 });
 
+// --- Follower display: mirror the leader's now-playing ---------------------
+// A follower plays nothing itself, so its own playbackState stays empty and
+// its kiosk/web UI would show nothing while the music is audible. While
+// following, poll the leader's /api/status and copy the visible part into
+// our playbackState + the usual WebSocket events; every screen then just
+// works. The tick loop in state.ts advances positionMs in between polls.
+// The poll stops itself as soon as we're no longer a follower.
+// ponytail: transport buttons on the follower still act locally (no-op);
+// forward them to the leader if that turns out to be wanted.
+const MIRROR_INTERVAL_MS = 2_000;
+let mirrorTimer: NodeJS.Timeout | null = null;
+let mirroredTrackKey = '';
+
+function stopMirror() {
+  if (!mirrorTimer) return;
+  clearInterval(mirrorTimer);
+  mirrorTimer = null;
+  mirroredTrackKey = '';
+  clearSpotifyToStandby();
+}
+
+async function mirrorTick(leaderUrl: string, leaderName: string) {
+  const { role, leaderUrl: current } = getMultiroomState();
+  if (role !== 'follower' || current !== leaderUrl) return stopMirror();
+  try {
+    const res = await fetch(new URL('/api/status', leaderUrl), { signal: AbortSignal.timeout(MIRROR_INTERVAL_MS) });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const leader = (await res.json()).playback;
+    if (!mirrorTimer || !leader) return; // stopped while we waited
+    const track = leader.currentTrack || null;
+    const key = track ? `${track.title}|${track.artist}|${track.coverUrl}` : '';
+    if (key !== mirroredTrackKey) {
+      mirroredTrackKey = key;
+      playbackState.currentTrack = track;
+      playbackState.queue = [];
+      broadcastWebSocket({ event: 'track_change', timestamp: Date.now(), data: { track, queue: [], isLiveSpotify: false } });
+    }
+    playbackState.isPlaying = !!leader.isPlaying;
+    playbackState.positionMs = leader.positionMs || 0;
+    playbackState.durationMs = leader.durationMs || 0;
+    playbackState.activeProfileName = `Speelt mee met ${leaderName}`;
+    broadcastWebSocket({
+      event: 'playback_state',
+      timestamp: Date.now(),
+      data: {
+        isPlaying: playbackState.isPlaying,
+        positionMs: playbackState.positionMs,
+        durationMs: playbackState.durationMs,
+        activeProfileName: playbackState.activeProfileName,
+      },
+    });
+  } catch (e: any) {
+    console.error(`[Multiroom] Status van leider ${leaderUrl} spiegelen mislukt:`, e?.message || e);
+  }
+}
+
+async function startMirror(leaderUrl: string, leaderHost: string) {
+  if (mirrorTimer) clearInterval(mirrorTimer);
+  mirroredTrackKey = '';
+  const known = await findHubByAddress(getDbKnownHubs(), [leaderHost], resolveAll).catch(() => null);
+  const name = known?.name || leaderUrl;
+  mirrorTimer = setInterval(() => void mirrorTick(leaderUrl, name), MIRROR_INTERVAL_MS);
+  void mirrorTick(leaderUrl, name);
+}
+
 // Called by the leader. Its address comes from the connection itself, so the
 // leader never needs to know (or guess) its own LAN address.
 router.post('/api/multiroom/follow', requireAudioPermission('audio:control'), async (req, res) => {
@@ -144,6 +209,7 @@ router.post('/api/multiroom/follow', requireAudioPermission('audio:control'), as
   } catch (e: any) {
     return res.status(500).json({ error: e.message });
   }
+  void startMirror(leaderUrl, host);
   res.json({ success: true, ...describeState() });
 });
 
@@ -247,6 +313,9 @@ router.post('/api/multiroom/join-request', requireAudioPermission('audio:control
   const hub = await requestingHub(req);
   if (!hub) return res.status(403).json({ error: 'Kent de aanvragende hub niet (op geen van zijn adressen) — voeg hem op deze hub toe bij Andere HSS-hubs, met API-sleutel.' });
   const { memberHubIds } = getMultiroomState();
+  // Drop it first so applyGroup sends a fresh follow even if we still list
+  // it — a follower that restarted is solo again while we'd think it joined.
+  setMemberHubIds(memberHubIds.filter((id) => id !== hub.id));
   const r = await applyGroup([...new Set([...memberHubIds, hub.id])], req.protocol);
   res.status(r.status).json(r.body);
 });
